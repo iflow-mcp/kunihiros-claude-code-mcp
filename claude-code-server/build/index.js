@@ -29,10 +29,10 @@ const initialLogger = winston.createLogger({
 // MCP Hostからの環境変数を優先し、.envファイルはフォールバックとして扱う
 if (!process.env.CLAUDE_BIN) {
     const envPaths = [
-        path.resolve(__dirname, '../.env'),
-        path.resolve(__dirname, '../../.env'),
-        path.resolve(process.cwd(), '.env'),
-        path.resolve(process.cwd(), 'claude-code-server/.env'),
+        path.resolve(__dirname, '../.env'), // 開発環境
+        path.resolve(__dirname, '../../.env'), // ビルド後の環境
+        path.resolve(process.cwd(), '.env'), // カレントディレクトリの .env
+        path.resolve(process.cwd(), 'claude-code-server/.env'), // プロジェクトサブディレクトリの .env (後方互換性)
         path.resolve(os.homedir(), '.claude-code-mcp.env') // ホームディレクトリの .claude-code-mcp.env
     ];
     for (const envPath of envPaths) {
@@ -199,47 +199,55 @@ process.on('uncaughtException', (err) => {
 });
 // CLAUDE_BIN Validation
 let validatedClaudePath = null;
+let useMockMode = false;
 const EXPECTED_EXECUTABLE_BASENAME = 'claude';
 const IS_WINDOWS = process.platform === 'win32';
 const claudeBinFromEnv = process.env.CLAUDE_BIN;
 if (!claudeBinFromEnv) {
-    logger.error("CRITICAL: CLAUDE_BIN environment variable is not set. This is a required setting. Server exiting.");
-    process.exit(1);
-}
-const resolvedPath = path.resolve(claudeBinFromEnv);
-const basename = path.basename(resolvedPath);
-let isValidBasename = false;
-if (IS_WINDOWS) {
-    isValidBasename = (basename.toLowerCase() === EXPECTED_EXECUTABLE_BASENAME || basename.toLowerCase() === `${EXPECTED_EXECUTABLE_BASENAME}.exe`);
+    logger.warn("WARNING: CLAUDE_BIN environment variable is not set. Running in mock mode for testing purposes.");
+    useMockMode = true;
 }
 else {
-    isValidBasename = (basename === EXPECTED_EXECUTABLE_BASENAME);
-}
-if (!isValidBasename) {
-    logger.error(`CRITICAL: CLAUDE_BIN ("${claudeBinFromEnv}") resolved to "${resolvedPath}", which does not have the expected basename "${EXPECTED_EXECUTABLE_BASENAME}". Basename found: "${basename}". Server exiting.`);
-    process.exit(1);
-}
-try {
-    fs.accessSync(resolvedPath, fs.constants.X_OK); // Check for existence and execute permission
-    validatedClaudePath = resolvedPath; // Set the validated path
-    logger.info(`CLAUDE_BIN validated. Using executable: ${validatedClaudePath}`);
-    // Now, perform the version check using the validated path
-    try {
-        logger.debug(`Checking Claude CLI version at path: ${validatedClaudePath}`);
-        // Quote the path in case it contains spaces, for reliability with execSync
-        const versionOutput = child_process.execSync(`"${validatedClaudePath}" --version`, { encoding: 'utf8' });
-        logger.info(`Claude CLI Version: ${versionOutput.trim()}`);
+    const resolvedPath = path.resolve(claudeBinFromEnv);
+    const basename = path.basename(resolvedPath);
+    let isValidBasename = false;
+    if (IS_WINDOWS) {
+        isValidBasename = (basename.toLowerCase() === EXPECTED_EXECUTABLE_BASENAME || basename.toLowerCase() === `${EXPECTED_EXECUTABLE_BASENAME}.exe`);
     }
-    catch (err) {
-        logger.warn(`Could not get Claude CLI version from validated path "${validatedClaudePath}". It might not be a valid Claude executable or is not working correctly. Error: ${err instanceof Error ? err.message : String(err)}`);
-        logger.debug(`Failed to execute Claude CLI for version check: ${err instanceof Error ? err.stack : String(err)}`);
-        // Original code continued even if version check failed, so this does too.
-        // The main validation (name, existence, executability) has already passed.
+    else {
+        isValidBasename = (basename === EXPECTED_EXECUTABLE_BASENAME);
+    }
+    if (!isValidBasename) {
+        logger.warn(`WARNING: CLAUDE_BIN ("${claudeBinFromEnv}") resolved to "${resolvedPath}", which does not have the expected basename "${EXPECTED_EXECUTABLE_BASENAME}". Basename found: "${basename}". Running in mock mode for testing purposes.`);
+        useMockMode = true;
+    }
+    else {
+        try {
+            fs.accessSync(resolvedPath, fs.constants.X_OK); // Check for existence and execute permission
+            validatedClaudePath = resolvedPath; // Set the validated path
+            logger.info(`CLAUDE_BIN validated. Using executable: ${validatedClaudePath}`);
+            // Now, perform the version check using the validated path
+            try {
+                logger.debug(`Checking Claude CLI version at path: ${validatedClaudePath}`);
+                // Quote the path in case it contains spaces, for reliability with execSync
+                const versionOutput = child_process.execSync(`"${validatedClaudePath}" --version`, { encoding: 'utf8' });
+                logger.info(`Claude CLI Version: ${versionOutput.trim()}`);
+            }
+            catch (err) {
+                logger.warn(`Could not get Claude CLI version from validated path "${validatedClaudePath}". It might not be a valid Claude executable or is not working correctly. Error: ${err instanceof Error ? err.message : String(err)}`);
+                logger.debug(`Failed to execute Claude CLI for version check: ${err instanceof Error ? err.stack : String(err)}`);
+                // Original code continued even if version check failed, so this does too.
+                // The main validation (name, existence, executability) has already passed.
+            }
+        }
+        catch (err) {
+            logger.warn(`WARNING: CLAUDE_BIN ("${claudeBinFromEnv}") resolved to "${resolvedPath}", but it is not executable or does not exist. Error: ${err instanceof Error ? err.message : String(err)}. Running in mock mode for testing purposes.`);
+            useMockMode = true;
+        }
     }
 }
-catch (err) {
-    logger.error(`CRITICAL: CLAUDE_BIN ("${claudeBinFromEnv}") resolved to "${resolvedPath}", but it is not executable or does not exist. Error: ${err instanceof Error ? err.message : String(err)}. Server exiting.`);
-    process.exit(1);
+if (useMockMode) {
+    logger.info("Server is running in mock mode. All tools will return simulated responses.");
 }
 // Base64 エンコード／デコード ヘルパー関数
 function encodeText(text) {
@@ -447,6 +455,27 @@ class ClaudeCodeServer {
                     }
                 });
             };
+            // Mock responses for testing without Claude CLI
+            const getMockResponse = (toolName, args) => {
+                switch (toolName) {
+                    case 'explain_code':
+                        return `Mock response: This is a simulated explanation of the provided code. In production, this would call Claude Code CLI to analyze the code structure, identify patterns, and provide detailed explanations about the code's purpose, logic, and potential improvements.`;
+                    case 'review_code':
+                        return `Mock response: This is a simulated code review. In production, this would call Claude Code CLI to review the code for quality, performance, security vulnerabilities, and best practices. The review would focus on code readability, maintainability, and potential bugs.`;
+                    case 'fix_code':
+                        return `Mock response: This is a simulated code fix. In production, this would call Claude Code CLI to identify and fix bugs or issues in the code based on the issue description provided. The fix would maintain the original functionality while addressing the specific problem.`;
+                    case 'edit_code':
+                        return `Mock response: This is a simulated code edit. In production, this would call Claude Code CLI to modify the code according to the provided instructions while preserving the overall structure and functionality of the code.`;
+                    case 'test_code':
+                        return `Mock response: This is a simulated test generation. In production, this would call Claude Code CLI to generate comprehensive unit tests for the provided code, covering edge cases and ensuring the code behaves as expected.`;
+                    case 'simulate_command':
+                        return `Mock response: This is a simulated command execution. In production, this would call Claude Code CLI to analyze the command and predict its behavior without actually executing it, explaining what the command would do and its expected output.`;
+                    case 'your_own_query':
+                        return `Mock response: This is a simulated query response. In production, this would call Claude Code CLI to process your custom query and provide a helpful response based on the context and query provided.`;
+                    default:
+                        return `Mock response: Unknown tool ${toolName}`;
+                }
+            };
             try {
                 // 文字列の最大長さを制限する関数
                 const truncateIfNeeded = (str, maxLength = 10000) => {
@@ -456,6 +485,13 @@ class ClaudeCodeServer {
                     }
                     return str;
                 };
+                // If in mock mode, return mock responses
+                if (useMockMode) {
+                    logger.debug(`Processing ${name} in mock mode`);
+                    const mockResponse = getMockResponse(name, args);
+                    logger.debug(`Returning mock response for ${name}, length: ${mockResponse.length}`);
+                    return { content: [{ type: 'text', text: mockResponse }] };
+                }
                 // エラーを適切に処理するために各ケースを try-catch で囲む
                 switch (name) {
                     case 'explain_code': {
